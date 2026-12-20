@@ -53,7 +53,7 @@ from dwg_tables import (  # noqa: E402
 )
 from import_materials import (  # noqa: E402
     match_rows, match_rows_design_base, match_rows_merged, match_rows_starthere,
-    resolve_template, write_xls,
+    fill_design_from_asbuilt, resolve_template, write_xls,
 )
 
 PROJ_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z]\d{3}", re.I)
@@ -721,6 +721,12 @@ def main(argv=None):
 
         base_mode = ("starthere" if args.row_base == "auto" else args.row_base)
         rows, extras, stats = MATCHERS[base_mode](asbuilt, design, mode=args.match_mode)
+        # 施工图量整列为空而竣工图列不为空 → 施工图量=竣工图量（2026-12-08 用户口径）
+        filled = fill_design_from_asbuilt(rows)
+        if filled:
+            print("  [施工图量补齐] %s：整列为空，已按「施工图量=竣工图量」补齐 %d 行" %
+                  (base[:20], filled))
+        stats["design_filled_from_asbuilt"] = filled
         stats.update({"project_no": proj_no, "project_name": name,
                       "row_base": base_mode, "single_asbuilt": single,
                       "design_source": "用户施工图文件（竣工图内施工图材料表已忽略）",

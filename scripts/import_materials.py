@@ -230,11 +230,24 @@ def match_rows_starthere(asbuilt, design, mode="group"):
         side.insert(i, value)
         return max(len(left), len(right))
 
+    def pad_sides():
+        """把两侧补齐到 n 行。
+
+        ins 只往一侧插行、n 取两侧最大值，另一侧就可能比 n 短；
+        后面按 range(n) 下标取 left[i]/right[i] 时会 IndexError（实测
+        IC25D029 双图生成整份失败）。补 None 表示"这一行只属于另一侧"，
+        与后续 zip 里 `L is None and R is None` 的语义一致。
+        """
+        for side in (left, right):
+            if len(side) < n:
+                side.extend([None] * (n - len(side)))
+
     # ---- 2. StartHere 初始化：A 序号、O 公式（只比较 C=J） ----
     def assign_A():
         for i in range(n):
             if left[i] is not None:
                 left[i]["A"] = i - 3 + 1       # Excel 行 4 -> A=1
+    pad_sides()
     assign_A()
 
     # ---- 3. CompareAndSync 循环（每次调用最多做一个动作） ----
@@ -313,6 +326,7 @@ def match_rows_starthere(asbuilt, design, mode="group"):
             break
 
     # ---- 4. StartHere 收尾：A 列 FillDown -> 按 A 升序排序 -> 重排序号 ----
+    pad_sides()
     lastA = None
     for i in range(n):
         if left[i] is not None:
@@ -320,8 +334,10 @@ def match_rows_starthere(asbuilt, design, mode="group"):
                 left[i]["A"] = lastA
             else:
                 lastA = left[i]["A"]
-    order = sorted(range(n), key=lambda i: (left[i] is None or left[i].get("A") is None,
-                                            left[i].get("A") if left[i] else 0, i))
+    def _sort_a(i):
+        v = left[i].get("A") if left[i] else None
+        return (v is None, v if isinstance(v, (int, float)) else 0, i)
+    order = sorted(range(n), key=_sort_a)
     left = [left[i] if i < len(left) else None for i in order]
     right = [right[i] if i < len(right) else None for i in order]
     for i in range(n):
@@ -348,6 +364,39 @@ def match_rows_starthere(asbuilt, design, mode="group"):
     stats = _stats(asbuilt, design, out, extras)
     stats["row_base"] = "starthere"
     return out, extras, stats
+
+
+def fill_design_from_asbuilt(rows):
+    """施工图数量「整列为空」而竣工图数量列有值 → 施工图量=竣工图量。
+
+    规则来源：套价技能 audit_xls.py 规则 N / SKILL.md（2026-12-08 用户口径）。
+    触发条件（全部满足才填）：
+      1. 至少有一行材料（非标题行）竣工图量 a_qty 为正数；
+      2. 所有这些行的施工图量 l_qty 均为空/0（即整列为空）。
+    个别新增项施工图量为空（其它行有施工图量）属正常，不填。
+    原地修改 rows，返回补齐行数；补齐后 matched 置 True（两侧数量已一致）。
+    """
+    def _num(v):
+        if v in (None, ""):
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    aware = [r for r in rows if not r.get("is_header")
+             and (_num(r.get("a_qty")) or 0) > 0]
+    if not aware:
+        return 0
+    if any((_num(r.get("l_qty")) or 0) != 0 for r in aware):
+        return 0                      # 整列不为空 → 个别空值是新增项，保持留空
+    n = 0
+    for r in aware:
+        r["l_qty"] = r["a_qty"]
+        if r.get("matched") is False:
+            r["matched"] = True
+        n += 1
+    return n
 
 
 def _stats(asbuilt, design, out, extras):
@@ -686,8 +735,13 @@ def main(argv=None):
     matcher = {"asbuilt": match_rows, "design": match_rows_design_base,
                "merged": match_rows_merged, "starthere": match_rows_starthere}[args.row_base]
     rows, extras, stats = matcher(asbuilt, design, mode=args.match_mode)
+    # 施工图量整列为空而竣工图列不为空 → 施工图量=竣工图量（2026-12-08 用户口径）
+    filled = fill_design_from_asbuilt(rows)
+    if filled:
+        print("提示：施工图数量整列为空，已按「施工图量=竣工图量」补齐 %d 行。" % filled)
     stats["row_base"] = args.row_base
     stats["design_source"] = "用户施工图文件（竣工图内施工图材料表已忽略）"
+    stats["design_filled_from_asbuilt"] = filled
 
     print("行序基准：%s | 竣工图 %d 行（材料 %d 项） | 施工图 %d 行（材料 %d 项）" % (
         args.row_base, stats["asbuilt_rows"], stats["asbuilt_items"],
