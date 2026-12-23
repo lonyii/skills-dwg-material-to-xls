@@ -328,6 +328,7 @@ VLISP；中望等若不兼容自动回退，速度同旧版但功能不受影响
 | `--asbuilt-rows` / `--design-rows` | 复用 `dwg_tables.py extract --out` 产出的 rows.json |
 | `--asbuilt-cache` / `--design-cache` | 复用 `inspect --cache` 产出的实体 JSON，不再启动 CAD |
 | `--asbuilt-tables 1` / `--design-tables 1,2` | 手动指定表编号（配合 inspect） |
+| `--asbuilt-project-no IC26E315` / `--design-project-no IC26E315` | 按工程编号筛表；不传时自动用竣工图文件名里的编号（v2.5.30 起 `import_materials` 也支持，施工图夹带别的工程表时自动剔除） |
 | `dwg_tables.py extract --project-no NC25E096` | 按图签项目编号精确过滤表，剔除同一 DWG 里其它工程的表（多工程混放时必用） |
 | `--asbuilt-stage` / `--design-stage` | 默认 `竣工图` / `施工图`，可设 `auto` 取全部表 |
 | `--match-mode group\|global\|hybrid` | 默认 `group`（严格同分组）；分组名不一致时用 `hybrid`（先同组再全局）或 `global` |
@@ -339,6 +340,7 @@ VLISP；中望等若不兼容自动回退，速度同旧版但功能不受影响
 | `--dry-run` | 只核对不写 Excel |
 
 ## 故障排查
+- **施工图部分混进别的工程的配套材料（成品多出整组「配套部分：」等分部）**：v2.5.30 已修复。`auto_export` 早有多工程编号守卫，但 `import_materials` 这条路（含 `gas-settlement-archive-tool/matgen.py` 按图纸生成平差表）没有传编号、CLI 也没有该参数，施工图侧把「阶段=施工图」的所有表都拼了进来（实测 IC26E315 施工图里画着 IC26E320 配套工程的 22 行表，成品 18 行变 40 行、配套 20 项成了「竣工空 + 施工有量」的假新增）。现在 `import_materials` 支持 `--asbuilt-project-no` / `--design-project-no`，缺省自动取竣工图文件名里的编号筛施工图表；编号筛空整张图时退回按阶段全取并打印警告，不会静默产出施工量全空的错账。
 - **StartHere 精确复刻**：v2.5.27 起默认 `row-base=starthere`，Python 逐动作复刻模板宏 `StartHere`（同分部 Cut/Insert 移动对齐、A 列排序、O 列按描述判等）；两边都有的物料只调整顺序，不生成重复行。
 - **材料归一规则**：v2.5.26 起默认完全采用模板宏 `StartHere` 的规则——分组名相同、描述+单位字符串完全相同才配对；不再用别名/模糊指纹。需要旧版兼容规则时设置环境变量 `DWG2XLS_LEGACY_MATCH=1`。
 - **施工图材料表独有项没进成品**：v2.5.25 已修复 `choose_row_base` 把无分组独有项误判为「不同分组」的问题（实测 NC24I053：玻璃标示桩、闸阀单闸板等 39 项）；现自动选 `merged`，成品保留施工图全部物料。同一物料不同写法（如「玻璃标示桩」/「标识桩」、「闸阀…（单闸板）」）由已验证别名与统一指纹自动配对，避免重复增减。

@@ -55,6 +55,8 @@ from dwg_tables import extract_rows, norm_desc  # noqa: E402
 DEFAULT_SHEET = "1-初步比对"
 SUMMARY_SHEET = "2-汇总"
 FIRST_ROW = 4
+# 工程编号形如 IC26E315 / NC25E096：两位字母 + 年份 + 一位字母 + 三位流水
+PROJ_RE = re.compile(r"[A-Z]{2}\d{2}[A-Z]\d{3}", re.I)
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 def _asset_file(ascii_name, legacy_cn_name):
@@ -668,11 +670,15 @@ def write_xls(template, out_path, rows, sheet_name=DEFAULT_SHEET, fill_summary=T
 # --------------------------------------------------------------------------- #
 # 数据输入
 # --------------------------------------------------------------------------- #
-def _rows_from_source(args, prefix):
-    """优先使用现成的 rows.json；否则调用 dwg_tables 从 DWG/DXF 提取。"""
+def _rows_from_source(args, prefix, project_no=""):
+    """优先使用现成的 rows.json；否则调用 dwg_tables 从 DWG/DXF 提取。
+
+    返回 (rows, tables)：tables 是这张图检测到的全部表（含图签编号），
+    供调用方判断「一张图混放了几个工程」。
+    """
     rows_json = getattr(args, prefix + "_rows")
     if rows_json:
-        return json.load(open(rows_json, encoding="utf-8"))["rows"]
+        return json.load(open(rows_json, encoding="utf-8"))["rows"], []
     drawing = getattr(args, prefix + "_path") or "drawing"
     result = extract_rows(
         drawing,
@@ -680,8 +686,17 @@ def _rows_from_source(args, prefix):
         cache=getattr(args, prefix + "_save_cache"),
         stage=getattr(args, prefix + "_stage"),
         tables=getattr(args, prefix + "_tables"),
+        project_no=project_no or None,
     )
-    return result["rows"]
+    return result["rows"], result.get("tables") or []
+
+
+def guess_project_no(path, given=""):
+    """本工程编号：显式给出优先，其次文件名（归档命名如 IC26E315-竣工图-1.dwg）。"""
+    if given:
+        return str(given).strip().upper()
+    m = PROJ_RE.search(os.path.basename(str(path or "")))
+    return m.group(0).upper() if m else ""
 
 
 def _ids(s):
@@ -702,6 +717,11 @@ def main(argv=None):
     p.add_argument("--design-stage", default="施工图")
     p.add_argument("--asbuilt-tables", type=_ids, default=None)
     p.add_argument("--design-tables", type=_ids, default=None)
+    p.add_argument("--asbuilt-project-no", dest="asbuilt_project_no", default="",
+                   help="竣工图工程编号（缺省从文件名识别）")
+    p.add_argument("--design-project-no", dest="design_project_no", default="",
+                   help="施工图工程编号：施工图混放多个工程的材料表时按此精确筛表，"
+                        "缺省沿用竣工图编号（IC26E315 施工图夹带 IC26E320 配套表即此类）")
     p.add_argument("--match-mode", default="group", choices=("group", "global", "hybrid"))
     p.add_argument("--row-base", default="starthere",
                    choices=("asbuilt", "design", "merged", "starthere"),
@@ -725,9 +745,35 @@ def main(argv=None):
     if not (args.design_rows or args.design_path or args.design_cache):
         p.error("需要 --design 或 --design-rows / --design-cache")
 
-    # 施工图数据只取用户发送的施工图文件；竣工图 DWG 里残留的施工图版材料表一律忽略
-    asbuilt = _rows_from_source(args, "asbuilt")
-    design = _rows_from_source(args, "design")
+    # 施工图数据只取用户发送的施工图文件；竣工图 DWG 里残留的施工图版材料表一律忽略。
+    # 一张图混放多个工程时（实测 IC26E315 施工图里画着 IC26E320 配套工程的表），
+    # 施工图侧按本工程编号精确筛表，避免把别的工程的材料当成本工程新增量。
+    ab_no = guess_project_no(args.asbuilt_path or args.asbuilt_rows or args.asbuilt_cache,
+                             args.asbuilt_project_no)
+    dg_no = str(args.design_project_no or "").strip().upper() or ab_no \
+        or guess_project_no(args.design_path or args.design_rows or args.design_cache)
+    asbuilt, _ab_tables = _rows_from_source(args, "asbuilt", ab_no)
+    design, dg_tables = _rows_from_source(args, "design", dg_no)
+    if not design and dg_no:
+        # 编号筛表把整张图都筛掉了（文件名编号与图签不符等）→ 退回按阶段全取，
+        # 宁可多取并提示，也不静默产出「施工图量全空」的错账。
+        design, dg_tables = _rows_from_source(args, "design", "")
+        if design:
+            print("提示：施工图里没有编号为 %s 的材料表，已按阶段全取，请核对是否混入别的工程。"
+                  % dg_no)
+            dg_no = ""
+    dg_nos = sorted({str(t.get("no") or "").strip().upper() for t in dg_tables if t.get("no")})
+    if len(dg_nos) > 1:
+        if not dg_no:
+            print("警告：施工图含 %d 个工程编号（%s），未识别出本工程编号，已全部提取；"
+                  "如混入别的工程，请用 --design-project-no 指定本工程编号。"
+                  % (len(dg_nos), "、".join(dg_nos)))
+        elif dg_no not in dg_nos:
+            print("警告：施工图里没有编号为 %s 的材料表（检测到 %s），已按阶段全取。"
+                  % (dg_no, "、".join(dg_nos)))
+        else:
+            print("提示：施工图含 %d 个工程编号（%s），已按本工程 %s 筛表。"
+                  % (len(dg_nos), "、".join(dg_nos), dg_no))
     if not design:
         print("提示：施工图资料未提取到材料表，施工图数量将全部留空（请确认施工图文件）。")
 
@@ -741,6 +787,8 @@ def main(argv=None):
         print("提示：施工图数量整列为空，已按「施工图量=竣工图量」补齐 %d 行。" % filled)
     stats["row_base"] = args.row_base
     stats["design_source"] = "用户施工图文件（竣工图内施工图材料表已忽略）"
+    stats["project_no"] = dg_no
+    stats["design_tables_no"] = dg_nos
     stats["design_filled_from_asbuilt"] = filled
 
     print("行序基准：%s | 竣工图 %d 行（材料 %d 项） | 施工图 %d 行（材料 %d 项）" % (
