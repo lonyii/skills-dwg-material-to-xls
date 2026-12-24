@@ -673,12 +673,13 @@ def write_xls(template, out_path, rows, sheet_name=DEFAULT_SHEET, fill_summary=T
 def _rows_from_source(args, prefix, project_no=""):
     """优先使用现成的 rows.json；否则调用 dwg_tables 从 DWG/DXF 提取。
 
-    返回 (rows, tables)：tables 是这张图检测到的全部表（含图签编号），
-    供调用方判断「一张图混放了几个工程」。
+    返回 (rows, tables, project_filter)：tables 是编号过滤后保留的表（含图签
+    编号），project_filter 记录被编号过滤剔除的异工程编号，供调用方判断
+    「整张图是不是别的工程」。
     """
     rows_json = getattr(args, prefix + "_rows")
     if rows_json:
-        return json.load(open(rows_json, encoding="utf-8"))["rows"], []
+        return json.load(open(rows_json, encoding="utf-8"))["rows"], [], {}
     drawing = getattr(args, prefix + "_path") or "drawing"
     result = extract_rows(
         drawing,
@@ -688,7 +689,8 @@ def _rows_from_source(args, prefix, project_no=""):
         tables=getattr(args, prefix + "_tables"),
         project_no=project_no or None,
     )
-    return result["rows"], result.get("tables") or []
+    return (result["rows"], result.get("tables") or [],
+            result.get("project_filter") or {})
 
 
 def guess_project_no(path, given=""):
@@ -752,12 +754,26 @@ def main(argv=None):
                              args.asbuilt_project_no)
     dg_no = str(args.design_project_no or "").strip().upper() or ab_no \
         or guess_project_no(args.design_path or args.design_rows or args.design_cache)
-    asbuilt, _ab_tables = _rows_from_source(args, "asbuilt", ab_no)
-    design, dg_tables = _rows_from_source(args, "design", dg_no)
-    if not design and dg_no:
-        # 编号筛表把整张图都筛掉了（文件名编号与图签不符等）→ 退回按阶段全取，
-        # 宁可多取并提示，也不静默产出「施工图量全空」的错账。
-        design, dg_tables = _rows_from_source(args, "design", "")
+    asbuilt, _ab_tables, _ab_pf = _rows_from_source(args, "asbuilt", ab_no)
+    design, dg_tables, dg_pf = _rows_from_source(args, "design", dg_no)
+    # 整张施工图的材料表都带别的工程编号（实测 IC26E333 任务喂进 IC26E335
+    # 低压外管配套图）：这是拿错图，不是「本工程图忘写编号」。不能回退全取，
+    # 否则配套工程量会被当成本单施工图量；按无独立施工图处理，后续由
+    # fill_design_from_asbuilt 让施工图量=竣工图量，并在报告里留痕。
+    dg_foreign_nos = sorted(dg_pf.get("excluded_nos") or [])
+    dg_whole_foreign = (
+        not design and bool(dg_no) and bool(dg_foreign_nos)
+        and not int(dg_pf.get("kept_unnumbered") or 0))
+    if dg_whole_foreign:
+        print("警告：施工图图签编号为 %s，与本工程 %s 不符，判定为其他工程图纸，"
+              "未提取其材料量；如确为本工程图纸请用 --design-project-no 指定。"
+              % ("、".join(dg_foreign_nos), dg_no))
+        dg_tables = []
+    elif not design and dg_no:
+        # 编号筛表把整张图都筛掉了，且没有证据表明是异编号整图（图签无编号 /
+        # 文件名编号与图签不符等）→ 退回按阶段全取，宁可多取并提示，
+        # 也不静默产出「施工图量全空」的错账。
+        design, dg_tables, _dg_pf2 = _rows_from_source(args, "design", "")
         if design:
             print("提示：施工图里没有编号为 %s 的材料表，已按阶段全取，请核对是否混入别的工程。"
                   % dg_no)
@@ -790,6 +806,8 @@ def main(argv=None):
     stats["project_no"] = dg_no
     stats["design_tables_no"] = dg_nos
     stats["design_filled_from_asbuilt"] = filled
+    # 整图异编号被跳过（拿错施工图）时留痕，供上层收集报告/网页提示人工核对。
+    stats["foreign_design_skipped"] = dg_foreign_nos if dg_whole_foreign else []
 
     print("行序基准：%s | 竣工图 %d 行（材料 %d 项） | 施工图 %d 行（材料 %d 项）" % (
         args.row_base, stats["asbuilt_rows"], stats["asbuilt_items"],

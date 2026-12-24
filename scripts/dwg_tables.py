@@ -1534,6 +1534,11 @@ def extract_rows(drawing, from_json=None, cache=None, stage="auto", tables=None,
                  project_no=None):
     ents, meta = load_entities(drawing, from_json=from_json, cache=cache)
     detected = detect_tables(ents)
+    # 编号过滤留痕：调用方要靠 excluded_nos 区分「整张图都是别的编号工程」
+    # （如 IC26E333 任务喂进 IC26E335 配套图）与「本工程图但图签没写编号」，
+    # 前者不能在筛空后回退全取，否则等于又把外工程材料量并回来。
+    pf = {"want": (project_no or "").strip().upper(), "all_nos": [],
+          "excluded_nos": [], "kept_unnumbered": 0}
     # 一张 DWG 混放多个工程时，按项目编号精确剔除别的工程的表（实测 NC25E096
     # 施工图含 NC24H337 外管配合表）。编号唯一可靠，优先于工程名。
     if project_no:
@@ -1542,6 +1547,10 @@ def extract_rows(drawing, from_json=None, cache=None, stage="auto", tables=None,
         if numbered:
             # 只保留编号等于目标的表；无编号的表保留（老图纸图签可能没写编号），
             # 交由后续工程名/阶段筛选处理。这样既不混入别工程，也不误删本工程表。
+            pf["all_nos"] = sorted({t["no"].upper() for t in numbered})
+            pf["excluded_nos"] = sorted({
+                t["no"].upper() for t in numbered if t["no"].upper() != want})
+            pf["kept_unnumbered"] = sum(1 for t in detected if not t.get("no"))
             detected = [t for t in detected
                         if not t.get("no") or t["no"].upper() == want]
     chosen = [t for t in detected if t["id"] in tables] if tables else \
@@ -1564,6 +1573,7 @@ def extract_rows(drawing, from_json=None, cache=None, stage="auto", tables=None,
     return {"meta": {k: v for k, v in meta.items() if k != "entities"},
             "tables": [{k: v for k, v in t.items() if k != "bounds"} for t in detected],
             "selected": [t["id"] for t in chosen],
+            "project_filter": pf,
             "rows": rows}
 
 
